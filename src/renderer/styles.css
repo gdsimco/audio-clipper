@@ -91,6 +91,10 @@ button:disabled {
   color: #d1d1d6;
 }
 
+.file-title .more {
+  flex: none;
+}
+
 .file-title .dirty {
   width: 6px;
   height: 6px;

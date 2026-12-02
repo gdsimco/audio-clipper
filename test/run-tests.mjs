@@ -139,6 +139,30 @@ test('linear resample halves length', () => {
   assert.equal(r.channels[0][10], 20);
 });
 
+test('tracks normalize so the earliest starts at 0', () => {
+  const { tracks, shift } = ops.normalizeOffsets([{ offset: 30 }, { offset: 10 }]);
+  assert.equal(shift, 10);
+  assert.deepEqual(tracks.map((t) => t.offset), [20, 0]);
+  const same = [{ offset: 0 }, { offset: 5 }];
+  assert.equal(ops.normalizeOffsets(same).tracks, same);
+});
+
+test('track length is the kept audio', () => {
+  let t = ops.splitTile(ops.makeTiles(100), 0, 50);
+  t = ops.trimTile(t, 1, 'start', 60);
+  assert.equal(ops.trackLength(t), 90);
+});
+
+test('mixing sums tracks at their offsets and spreads mono to stereo', () => {
+  const a = ops.makeClip(1000, [new Float32Array([1, 1, 1])]);
+  const b = ops.makeClip(1000, [new Float32Array([0.5, 0.5]), new Float32Array([-0.5, -0.5])]);
+  const m = ops.mixClips([{ clip: a, at: 0 }, { clip: b, at: 2 }], 1000);
+  assert.equal(m.length, 4);
+  assert.equal(m.channels.length, 2);
+  assert.deepEqual([...m.channels[0]], [1, 1, 1.5, 0.5]);
+  assert.deepEqual([...m.channels[1]], [1, 1, 0.5, -0.5]);
+});
+
 let failed = 0;
 for (const t of tests) {
   try {

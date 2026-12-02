@@ -161,3 +161,37 @@ export function peakAmplitude(clip, peaks, s0, s1) {
   }
   return a;
 }
+
+// ---- tracks (multitrack) ----
+// A track is one opened file plus its clips, placed on a shared timeline:
+// { source, peaks, tiles, offset } where offset is the timeline sample its first clip starts at.
+// The clips of a track play back to back from there.
+
+/** Length of a track's kept audio. */
+export function trackLength(tiles) {
+  return totalLength(keptRanges(tiles));
+}
+
+/** Shift every track so the earliest one starts at 0. Returns { tracks, shift }. */
+export function normalizeOffsets(tracks) {
+  const min = Math.min(...tracks.map((t) => t.offset));
+  if (!min) return { tracks, shift: 0 };
+  return { tracks: tracks.map((t) => ({ ...t, offset: t.offset - min })), shift: min };
+}
+
+/**
+ * Sum clips placed on a timeline into one clip. parts: [{ clip, at }] (all at the same rate).
+ * Mono parts are copied to every channel of a stereo mix.
+ */
+export function mixClips(parts, sampleRate) {
+  const nc = Math.max(1, ...parts.map((p) => p.clip.channels.length));
+  const len = Math.max(0, ...parts.map((p) => p.at + p.clip.length));
+  const channels = Array.from({ length: nc }, () => new Float32Array(len));
+  for (const { clip, at } of parts) {
+    channels.forEach((out, c) => {
+      const src = clip.channels[Math.min(c, clip.channels.length - 1)];
+      for (let i = 0; i < src.length; i++) out[at + i] += src[i];
+    });
+  }
+  return makeClip(sampleRate, channels);
+}

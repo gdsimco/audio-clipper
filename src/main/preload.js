@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   writeExport: (opts) => ipcRenderer.invoke('write-export', opts),
   reveal: (p) => ipcRenderer.invoke('reveal', p),
   setDirty: (v) => ipcRenderer.send('set-dirty', v),
+  growTo: (h) => ipcRenderer.send('grow-to', h),
   pathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file) || null;

@@ -1,6 +1,6 @@
 # Audio Clipper
 
-A tiny audio trimmer modeled on the iPhone/Mac video trim tool. Open an audio file, drag the yellow handles, split it into clips, and export.
+A tiny audio trimmer modeled on the iPhone/Mac video trim tool. Open an audio file, drag the yellow handles, split it into clips, and export. Drop more files in to layer them as tracks and mix them into one clip.
 
 ## Install on a Mac
 
@@ -24,8 +24,11 @@ You need macOS 13 or newer and Apple's command line tools. If they're missing, t
 | Split into clips | Put the playhead where you want the cut and press **S** (✂) |
 | Remove a middle part | Split before and after it, click that clip, then press **Delete** (🗑) |
 | Fine-tune | Each clip has its own handles: click a clip, then drag its handles. Dragging a handle back out recovers trimmed audio |
+| Layer several sounds | With a file open, drop more audio files on the window (or **⇧⌘O** / *File → Add Track…*). Each one becomes its own track, played together with the others |
+| Line tracks up | Drag a clip to slide its whole track in time. It snaps to the playhead and to the other tracks' starts and ends. Click the time ruler to move the playhead |
+| Edit a track | Click it (or **↑/↓**) to select it; split, trim and delete then act on that track. **Delete** on a track with a single clip removes the track |
 | Undo / redo | **Ctrl/⌘+Z**, **Ctrl+Y** / **⇧⌘Z** |
-| Export | **Export** (Ctrl/⌘+S). With several clips you choose *separate files* (`name 1.wav`, `name 2.wav`, …) or *joined into one file*, as WAV or MP3 |
+| Export | **Export** (Ctrl/⌘+S). With several clips you choose *separate files* (`name 1.wav`, `name 2.wav`, …) or *joined into one file*, as WAV or MP3. With several tracks, everything is mixed down into one file |
 
 Other keys: **←/→** nudge the playhead 0.1 s (hold **Shift** for 1 s), **Tab** selects the next clip, **Home/End** jump to the start or end.
 

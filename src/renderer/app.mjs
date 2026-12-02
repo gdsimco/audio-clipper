@@ -1,6 +1,6 @@
 import * as ops from './audio-ops.mjs';
 import { sniffSampleRate, encodeWav, encodeMp3 } from './codecs.mjs';
-import { Strip, formatTime } from './strip.mjs';
+import { Strip, formatTime, neededHeight } from './strip.mjs';
 
 const api = window.api;
 const $ = (id) => document.getElementById(id);
@@ -8,67 +8,101 @@ const isMac = api.platform === 'darwin';
 const FADE_MS = 3; // tiny fade at cut points so joins don't click
 
 // ---------------- state ----------------
+// The project is one or more tracks on a shared timeline. Each track is an opened file
+// (never modified) plus its clips: { id, name, base, dir, source, peaks, tiles, offset }.
+// Track objects are immutable – every edit makes new ones, so undo is just keeping old arrays.
 const S = {
-  source: null, // original decoded audio – never modified
-  peaks: null,
-  file: null, // { name, base, dir }
-  tiles: null, // clips, see audio-ops.mjs
-  sel: 0, // selected clip index
-  savedTiles: null, // tiles at last export (for the unsaved dot)
+  tracks: null,
+  rate: 44100, // timeline sample rate (the first file's own rate; later files are decoded to it)
+  cur: 0, // selected track
+  sel: 0, // selected clip within that track
+  savedTracks: null, // tracks at last export (for the unsaved dot)
   history: [],
   future: [],
-  clip: null, // kept audio, flattened, for playback
-  playhead: 0, // position in kept audio (samples)
+  mix: null, // every track mixed down, for playback and export
+  playhead: 0, // timeline position (samples)
   playing: null,
   trimInfo: null, // set while a handle is being dragged
+  moveInfo: null, // set while a track is being slid
 };
 
 let audioCtx = null;
 let audioBuffer = null;
+let nextId = 1;
 
 const strip = new Strip($('strip'), S, {
-  select: (i) => {
-    S.sel = i;
+  select: (i, j) => {
+    S.cur = i;
+    S.sel = j;
     strip.redraw();
     updateUI();
   },
-  seek: (k) => seek(k),
+  seek: (t) => seek(t),
   trimming: (info) => {
     S.trimInfo = info;
     updateTime();
   },
-  trimmed: (tiles, edge) => {
-    commit(tiles);
+  trimmed: (i, tiles, edge) => {
+    const tr = S.tracks[i];
+    let offset = tr.offset;
+    // Trimming the front of a track keeps the rest of its audio where it is in time.
+    if (edge === 'start' && S.sel === 0) offset += tiles[0].s - tr.tiles[0].s;
+    commit(replaceTrack(i, { ...tr, tiles, offset }));
     // park the playhead at the edge you just dragged, so you can hear it
-    const off = ops.tileOffset(S.tiles, S.sel);
-    const t = S.tiles[S.sel];
-    seek(edge === 'start' ? off : Math.max(off, off + (t.e - t.s) - Math.round(S.clip.sampleRate * 0.5)));
+    const t = S.tracks[i];
+    const at = t.offset + ops.tileOffset(t.tiles, S.sel);
+    const len = t.tiles[S.sel].e - t.tiles[S.sel].s;
+    seek(edge === 'start' ? at : Math.max(at, at + len - Math.round(S.rate * 0.5)));
   },
+  moving: (info) => {
+    S.moveInfo = info;
+    updateTime();
+  },
+  moved: (i, offset) => commit(replaceTrack(i, { ...S.tracks[i], offset })),
 });
 
 window.audioClipper = { S, strip }; // handy in DevTools
 
+const replaceTrack = (i, tr) => S.tracks.map((x, j) => (j === i ? tr : x));
+const curTrack = () => S.tracks[S.cur];
+
 // ---------------- loading ----------------
-async function loadFile({ data, name, path }) {
-  if (isDirty() && !confirm(`Discard your edits to “${S.file.name}” and open “${name}”?`)) return;
+async function decode({ data, name, path }, rate) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  rate = rate || sniffSampleRate(bytes) || 44100;
+  const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  // Decoding with an OfflineAudioContext at a set rate gives us that rate: the file's own
+  // for the first track (no resampling), the project's for tracks added later.
+  const decoded = await new OfflineAudioContext(1, 1, rate).decodeAudioData(ab);
+  if (!decoded.length) throw new Error('empty');
+  const channels = [];
+  for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c).slice());
+  const source = ops.makeClip(decoded.sampleRate, channels);
+  const dot = name.lastIndexOf('.');
+  const dir = path ? path.slice(0, Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'))) : null;
+  return {
+    id: nextId++,
+    name,
+    base: dot > 0 ? name.slice(0, dot) : name,
+    dir,
+    source,
+    peaks: ops.computePeaks(source),
+    tiles: ops.makeTiles(source.length),
+    offset: 0,
+  };
+}
+
+/** Open a file as a new project (replacing what's open). */
+async function loadFile(f) {
+  if (isDirty() && !confirm(`Discard your edits to “${S.tracks[0].name}” and open “${f.name}”?`)) return false;
   stop();
-  busy(`Opening ${name}…`);
+  busy(`Opening ${f.name}…`);
   try {
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    const rate = sniffSampleRate(bytes) || 44100;
-    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    // Decoding with an OfflineAudioContext at the file's own rate avoids resampling.
-    const decoded = await new OfflineAudioContext(1, 1, rate).decodeAudioData(ab);
-    if (!decoded.length) throw new Error('empty');
-    const channels = [];
-    for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c).slice());
-    S.source = ops.makeClip(decoded.sampleRate, channels);
-    S.peaks = ops.computePeaks(S.source);
-    const dot = name.lastIndexOf('.');
-    const dir = path ? path.slice(0, Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'))) : null;
-    S.file = { name, base: dot > 0 ? name.slice(0, dot) : name, dir };
-    S.tiles = ops.makeTiles(S.source.length);
-    S.savedTiles = S.tiles;
+    const track = await decode(f);
+    S.rate = track.source.sampleRate;
+    S.tracks = [track];
+    S.savedTracks = S.tracks;
+    S.cur = 0;
     S.sel = 0;
     S.history = [];
     S.future = [];
@@ -79,17 +113,64 @@ async function loadFile({ data, name, path }) {
     strip.resize();
     strip.invalidate();
     updateUI();
+    return true;
   } catch (err) {
     console.error(err);
-    toast(`Couldn’t open “${name}”`, { error: true });
+    toast(`Couldn’t open “${f.name}”`, { error: true });
+    return false;
   } finally {
     busy(null);
   }
 }
 
+/** Add files as new tracks, starting at the beginning of the timeline. */
+async function addTracks(files) {
+  if (!S.tracks) {
+    const [first, ...rest] = files;
+    if (!first || !(await loadFile(first))) return;
+    if (rest.length) await addTracks(rest);
+    else fitWindow();
+    return;
+  }
+  stop();
+  const added = [];
+  for (const f of files) {
+    busy(`Adding ${f.name}…`);
+    try {
+      added.push(await decode(f, S.rate));
+    } catch (err) {
+      console.error(err);
+      toast(`Couldn’t open “${f.name}”`, { error: true });
+    }
+  }
+  busy(null);
+  if (!added.length) return;
+  commit([...S.tracks, ...added], S.tracks.length, 0);
+  fitWindow();
+  toast(
+    added.length > 1
+      ? `Added ${added.length} tracks — drag a clip to slide its track`
+      : `Added “${added[0].name}” — drag it to slide it in time`,
+  );
+}
+
+/** Grow the window if the tracks don't fit comfortably. */
+function fitWindow() {
+  requestAnimationFrame(() => {
+    const have = $('strip').getBoundingClientRect().height;
+    const need = neededHeight(S.tracks.length);
+    if (have < need) api.growTo?.(Math.ceil(window.innerHeight + need - have));
+  });
+}
+
 async function openViaDialog() {
   const f = await api.openDialog();
   if (f) loadFile(f);
+}
+
+async function addViaDialog() {
+  const f = await api.openDialog();
+  if (f) addTracks([f]);
 }
 
 async function openPath(p) {
@@ -100,104 +181,158 @@ async function openPath(p) {
   }
 }
 
+/** Files dropped on the window: open the first if nothing is open, add the rest as tracks. */
+async function dropFiles(files) {
+  if (files.length) addTracks(files);
+}
+
+async function dropPaths(paths) {
+  const files = [];
+  for (const p of paths) {
+    try {
+      files.push(await api.readFile(p));
+    } catch {
+      toast('Couldn’t read that file', { error: true });
+    }
+  }
+  dropFiles(files);
+}
+
 // ---------------- editing ----------------
-const isDirty = () => !!S.tiles && S.tiles !== S.savedTiles;
-const minLen = () => Math.round(S.source.sampleRate * 0.05);
+const isDirty = () => !!S.tracks && S.tracks !== S.savedTracks;
+const minLen = () => Math.round(S.rate * 0.05);
+
+const flatCache = new WeakMap(); // tiles -> that track's kept audio
+function flatTrack(tr) {
+  let c = flatCache.get(tr.tiles);
+  if (!c) {
+    c = ops.flatten(tr.source, ops.keptRanges(tr.tiles), Math.round((S.rate * FADE_MS) / 1000));
+    flatCache.set(tr.tiles, c);
+  }
+  return c;
+}
 
 function rebuild() {
   stop();
-  const fade = Math.round((S.source.sampleRate * FADE_MS) / 1000);
-  S.clip = ops.flatten(S.source, ops.keptRanges(S.tiles), fade);
+  const parts = S.tracks.map((tr) => ({ clip: flatTrack(tr), at: tr.offset }));
+  S.mix = parts.length === 1 && parts[0].at === 0 ? parts[0].clip : ops.mixClips(parts, S.rate);
   audioBuffer = null;
-  S.sel = Math.min(S.sel, S.tiles.length - 1);
-  S.playhead = Math.max(0, Math.min(S.playhead, S.clip.length));
+  S.cur = Math.max(0, Math.min(S.cur, S.tracks.length - 1));
+  S.sel = Math.max(0, Math.min(S.sel, curTrack().tiles.length - 1));
+  S.playhead = Math.max(0, Math.min(S.playhead, S.mix.length));
 }
 
-function commit(tiles, sel = S.sel) {
-  S.history.push({ tiles: S.tiles, sel: S.sel });
+function commit(tracks, cur = S.cur, sel = S.sel) {
+  S.history.push({ tracks: S.tracks, cur: S.cur, sel: S.sel });
   if (S.history.length > 300) S.history.shift();
   S.future = [];
-  S.tiles = tiles;
+  const n = ops.normalizeOffsets(tracks);
+  S.tracks = n.tracks;
+  S.playhead -= n.shift; // keep the playhead on the same audio
+  S.cur = cur;
   S.sel = sel;
   rebuild();
   strip.invalidate();
   updateUI();
 }
 
-function undo() {
-  if (!S.history.length) return;
-  S.future.push({ tiles: S.tiles, sel: S.sel });
-  ({ tiles: S.tiles, sel: S.sel } = S.history.pop());
+function restore(from, to) {
+  if (!from.length) return;
+  to.push({ tracks: S.tracks, cur: S.cur, sel: S.sel });
+  ({ tracks: S.tracks, cur: S.cur, sel: S.sel } = from.pop());
   rebuild();
   strip.invalidate();
   updateUI();
 }
 
-function redo() {
-  if (!S.future.length) return;
-  S.history.push({ tiles: S.tiles, sel: S.sel });
-  ({ tiles: S.tiles, sel: S.sel } = S.future.pop());
-  rebuild();
-  strip.invalidate();
-  updateUI();
-}
+const undo = () => restore(S.history, S.future);
+const redo = () => restore(S.future, S.history);
 
 function splitTarget() {
-  const { index, src } = ops.keptToTile(S.tiles, S.playhead);
-  return ops.splitTile(S.tiles, index, src, minLen()) ? { index, src } : null;
+  const tr = curTrack();
+  const local = S.playhead - tr.offset;
+  if (local <= 0 || local >= ops.trackLength(tr.tiles)) return null;
+  const { index, src } = ops.keptToTile(tr.tiles, local);
+  return ops.splitTile(tr.tiles, index, src, minLen()) ? { index, src } : null;
 }
 
 function split() {
   const target = splitTarget();
   if (!target) {
-    toast('Move the playhead inside a clip to split it');
+    toast(S.tracks.length > 1 ? 'Move the playhead inside a clip of the selected track to split it' : 'Move the playhead inside a clip to split it');
     return;
   }
   const keep = S.playhead;
-  commit(ops.splitTile(S.tiles, target.index, target.src, minLen()), target.index + 1);
+  const tr = curTrack();
+  commit(replaceTrack(S.cur, { ...tr, tiles: ops.splitTile(tr.tiles, target.index, target.src, minLen()) }), S.cur, target.index + 1);
   S.playhead = keep;
   updateUI();
 }
 
 function deleteClip() {
-  if (S.tiles.length < 2) {
+  const tr = curTrack();
+  if (tr.tiles.length < 2) {
+    if (S.tracks.length > 1) return removeTrack();
     toast('Drag the yellow handles to trim — split first to remove a middle part');
     return;
   }
   const i = S.sel;
-  const at = ops.tileOffset(S.tiles, i);
-  commit(ops.deleteTile(S.tiles, i), Math.min(i, S.tiles.length - 2));
-  S.playhead = Math.min(at, S.clip.length);
+  const at = tr.offset + ops.tileOffset(tr.tiles, i);
+  // Deleting a track's first clip leaves the rest of it where it is in time.
+  const offset = i === 0 ? tr.offset + (tr.tiles[0].e - tr.tiles[0].s) : tr.offset;
+  commit(replaceTrack(S.cur, { ...tr, tiles: ops.deleteTile(tr.tiles, i), offset }), S.cur, Math.min(i, tr.tiles.length - 2));
+  S.playhead = Math.max(0, Math.min(at, S.mix.length));
   updateUI();
 }
 
+function removeTrack() {
+  const name = curTrack().name;
+  commit(
+    S.tracks.filter((_, j) => j !== S.cur),
+    Math.min(S.cur, S.tracks.length - 2),
+    0,
+  );
+  toast(`Removed track “${name}”`, { action: 'Undo', onAction: undo });
+}
+
 function selectClip(delta) {
-  if (!S.tiles) return;
-  S.sel = (S.sel + delta + S.tiles.length) % S.tiles.length;
-  seek(ops.tileOffset(S.tiles, S.sel));
+  if (!S.tracks) return;
+  const tr = curTrack();
+  S.sel = (S.sel + delta + tr.tiles.length) % tr.tiles.length;
+  seek(tr.offset + ops.tileOffset(tr.tiles, S.sel));
+}
+
+function selectTrack(delta) {
+  if (!S.tracks || S.tracks.length < 2) return;
+  S.cur = Math.max(0, Math.min(S.tracks.length - 1, S.cur + delta));
+  const tr = curTrack();
+  const local = S.playhead - tr.offset;
+  S.sel = local >= 0 && local < ops.trackLength(tr.tiles) ? ops.keptToTile(tr.tiles, local).index : 0;
+  strip.redraw();
+  updateUI();
 }
 
 // ---------------- playback ----------------
 function ensureAudio() {
   if (!audioCtx) audioCtx = new AudioContext();
   if (!audioBuffer) {
-    const c = S.clip;
+    const c = S.mix;
     audioBuffer = audioCtx.createBuffer(c.channels.length, Math.max(1, c.length), c.sampleRate);
     c.channels.forEach((ch, i) => audioBuffer.copyToChannel(ch, i));
   }
 }
 
 function play() {
-  if (!S.clip?.length) return;
+  if (!S.mix?.length) return;
   ensureAudio();
   if (audioCtx.state === 'suspended') audioCtx.resume();
-  const from = S.playhead >= S.clip.length - 1 ? 0 : S.playhead;
+  const from = S.playhead >= S.mix.length - 1 ? 0 : S.playhead;
   startNode(from);
 }
 
 function startNode(from) {
   stopNode();
-  const sr = S.clip.sampleRate;
+  const sr = S.mix.sampleRate;
   const node = audioCtx.createBufferSource();
   node.buffer = audioBuffer;
   node.connect(audioCtx.destination);
@@ -237,48 +372,55 @@ const togglePlay = () => (S.playing ? stop() : play());
 function tick() {
   const p = S.playing;
   if (!p) return;
-  S.playhead = Math.min(S.clip.length, Math.round(p.from + (audioCtx.currentTime - p.t0) * S.clip.sampleRate));
+  S.playhead = Math.min(S.mix.length, Math.round(p.from + (audioCtx.currentTime - p.t0) * S.mix.sampleRate));
   strip.redraw();
   updateTime();
   requestAnimationFrame(tick);
 }
 
 function seek(k) {
-  S.playhead = Math.max(0, Math.min(S.clip.length, Math.round(k)));
-  // keep the selection on the clip under the playhead
-  const off = ops.tileOffset(S.tiles, S.sel);
-  const t = S.tiles[S.sel];
-  if (S.playhead < off || S.playhead > off + (t.e - t.s)) S.sel = ops.keptToTile(S.tiles, S.playhead).index;
+  S.playhead = Math.max(0, Math.min(S.mix.length, Math.round(k)));
+  // keep the selection on the selected track's clip under the playhead
+  const tr = curTrack();
+  const local = S.playhead - tr.offset;
+  const off = ops.tileOffset(tr.tiles, S.sel);
+  const t = tr.tiles[S.sel];
+  if ((local < off || local > off + (t.e - t.s)) && local >= 0 && local <= ops.trackLength(tr.tiles)) {
+    S.sel = ops.keptToTile(tr.tiles, local).index;
+  }
   if (S.playing) {
-    if (S.playhead < S.clip.length - 1) startNode(S.playhead);
+    if (S.playhead < S.mix.length - 1) startNode(S.playhead);
     else stop();
   }
   strip.redraw();
   updateUI();
 }
 
-const nudge = (sec) => S.clip && seek(S.playhead + sec * S.clip.sampleRate);
+const nudge = (sec) => S.mix && seek(S.playhead + sec * S.mix.sampleRate);
 
 // ---------------- export ----------------
 async function exportAudio() {
-  if (!S.clip) return;
+  if (!S.mix) return;
   stop();
-  const multi = S.tiles.length > 1;
-  const choice = await api.exportMenu({ multi, count: S.tiles.length });
+  const single = S.tracks.length === 1 ? S.tracks[0] : null;
+  // One track with several clips: separate files or joined. Several tracks: one mixed-down file.
+  const multi = !!single && single.tiles.length > 1;
+  const choice = await api.exportMenu({ multi, count: single?.tiles.length ?? 1 });
   if (!choice) return;
   const [format, mode] = choice.split(':');
   const separate = mode === 'separate';
+  const first = S.tracks[0];
   const target = await api.saveDialog({
-    defaultName: `${S.file.base}${separate ? '' : ' (edited)'}.${format}`,
-    defaultDir: S.file.dir,
+    defaultName: `${first.base}${separate ? '' : single ? ' (edited)' : ' (mix)'}.${format}`,
+    defaultDir: first.dir,
     ext: format,
     multi: separate,
   });
   if (!target) return;
-  const fade = Math.round((S.source.sampleRate * FADE_MS) / 1000);
+  const fade = Math.round((S.rate * FADE_MS) / 1000);
   const pieces = separate
-    ? S.tiles.map((t) => ops.fadeEdges(ops.flatten(S.source, [[t.s, t.e]]), fade, t.s > 0, t.e < S.source.length))
-    : [S.clip];
+    ? single.tiles.map((t) => ops.fadeEdges(ops.flatten(single.source, [[t.s, t.e]]), fade, t.s > 0, t.e < single.source.length))
+    : [S.mix];
   try {
     const files = [];
     for (let i = 0; i < pieces.length; i++) {
@@ -287,7 +429,7 @@ async function exportAudio() {
       files.push(format === 'mp3' ? await encodeMp3(pieces[i]) : encodeWav(pieces[i]));
     }
     const written = await api.writeExport({ target, files });
-    S.savedTiles = S.tiles;
+    S.savedTracks = S.tracks;
     updateUI();
     toast(written.length > 1 ? `Saved ${written.length} clips` : 'Saved', {
       action: isMac ? 'Show in Finder' : 'Show in folder',
@@ -303,42 +445,61 @@ async function exportAudio() {
 
 // ---------------- UI ----------------
 function updateTime() {
-  if (!S.clip) return;
-  const sr = S.clip.sampleRate;
+  if (!S.mix) return;
+  const sr = S.rate;
   const el = $('time');
   const info = S.trimInfo;
   if (info) {
     const t = info.tiles[S.sel];
-    const len = info.tiles.reduce((n, x) => n + (x.e - x.s), 0);
-    el.innerHTML = `<span class="hl">${info.edge === 'start' ? 'Start' : 'End'} ${formatTime(info.src / sr)}</span> · ${formatTime((t.e - t.s) / sr)} clip · ${formatTime(len / sr)} total`;
+    const len = ops.trackLength(info.tiles);
+    const what = S.tracks.length > 1 ? 'track' : 'total';
+    el.innerHTML = `<span class="hl">${info.edge === 'start' ? 'Start' : 'End'} ${formatTime(info.src / sr)}</span> · ${formatTime((t.e - t.s) / sr)} clip · ${formatTime(len / sr)} ${what}`;
     return;
   }
-  el.innerHTML = `<b>${formatTime(S.playhead / sr)}</b> / ${formatTime(S.clip.length / sr)}`;
+  const mv = S.moveInfo;
+  if (mv) {
+    el.innerHTML = `<span class="hl">Starts at ${formatTime(mv.offset / sr)}</span>`;
+    return;
+  }
+  el.innerHTML = `<b>${formatTime(S.playhead / sr)}</b> / ${formatTime(S.mix.length / sr)}`;
 }
 
 function updateUI() {
-  if (!S.clip) return;
+  if (!S.mix) return;
   updateTime();
+  const tr = curTrack();
+  const n = S.tracks.length;
   $('play-icon').setAttribute('href', S.playing ? '#i-pause' : '#i-play');
   $('btn-play').setAttribute('aria-label', S.playing ? 'Pause' : 'Play');
   $('btn-undo').disabled = !S.history.length;
   $('btn-split').disabled = !splitTarget();
-  $('btn-delete').disabled = S.tiles.length < 2;
-  $('btn-export').textContent = S.tiles.length > 1 ? `Export ${S.tiles.length}` : 'Export';
+  const removesTrack = tr.tiles.length < 2 && n > 1;
+  $('btn-delete').disabled = tr.tiles.length < 2 && n < 2;
+  $('btn-delete').title = removesTrack ? 'Remove selected track (Delete)' : 'Delete selected clip (Delete)';
+  $('btn-delete').setAttribute('aria-label', removesTrack ? 'Remove track' : 'Delete clip');
+  const clips = n === 1 ? tr.tiles.length : 1;
+  $('btn-export').textContent = clips > 1 ? `Export ${clips}` : 'Export';
 
+  const first = S.tracks[0];
   const t = $('file-title');
   t.replaceChildren();
   const name = document.createElement('span');
   name.className = 'name';
-  name.textContent = S.file.name;
+  name.textContent = first.name;
   t.append(name);
+  if (n > 1) {
+    const more = document.createElement('span');
+    more.className = 'more';
+    more.textContent = `+ ${n - 1} more track${n > 2 ? 's' : ''}`;
+    t.append(more);
+  }
   if (isDirty()) {
     const dot = document.createElement('span');
     dot.className = 'dirty';
     dot.title = 'Edited — not exported yet';
     t.append(dot);
   }
-  document.title = `${S.file.name} — Audio Clipper`;
+  document.title = `${first.name}${n > 1 ? ` + ${n - 1}` : ''} — Audio Clipper`;
   api.setDirty(isDirty());
 }
 
@@ -367,7 +528,7 @@ function busy(text) {
 }
 
 // ---------------- wiring ----------------
-const actions = { open: openViaDialog, export: exportAudio, undo, redo, split, delete: deleteClip };
+const actions = { open: openViaDialog, addTrack: addViaDialog, export: exportAudio, undo, redo, split, delete: deleteClip };
 
 $('empty').addEventListener('click', openViaDialog);
 $('btn-play').addEventListener('click', togglePlay);
@@ -383,12 +544,13 @@ document.addEventListener('mouseup', () => {
 
 api.onMenu((cmd) => actions[cmd]?.());
 api.onOpenPath(openPath);
+api.onDropPaths?.(dropPaths);
 
 document.addEventListener('keydown', (e) => {
   const mod = isMac ? e.metaKey : e.ctrlKey;
   const k = e.key.toLowerCase();
-  if (mod && k === 'o') return e.preventDefault(), openViaDialog();
-  if (!S.clip) return;
+  if (mod && k === 'o') return e.preventDefault(), e.shiftKey ? addViaDialog() : openViaDialog();
+  if (!S.mix) return;
   if (mod && (k === 's' || k === 'e')) return e.preventDefault(), exportAudio();
   if (mod && k === 'z') return e.preventDefault(), e.shiftKey ? redo() : undo();
   if (mod && k === 'y') return e.preventDefault(), redo();
@@ -416,6 +578,14 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault();
       nudge(e.shiftKey ? 1 : 0.1);
       break;
+    case 'ArrowUp':
+      e.preventDefault();
+      selectTrack(-1);
+      break;
+    case 'ArrowDown':
+      e.preventDefault();
+      selectTrack(1);
+      break;
     case 'Tab':
       e.preventDefault();
       selectClip(e.shiftKey ? -1 : 1);
@@ -424,16 +594,17 @@ document.addEventListener('keydown', (e) => {
       seek(0);
       break;
     case 'End':
-      seek(S.clip.length);
+      seek(S.mix.length);
       break;
   }
 });
 
-// drag & drop anywhere in the window
+// drag & drop anywhere in the window: opens a file, or adds it as a track when one is open
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => {
   if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
   dragDepth++;
+  $('drop-overlay').textContent = S.tracks ? 'Drop to add as a new track' : 'Drop to open';
   document.body.classList.add('dragging');
 });
 window.addEventListener('dragleave', () => {
@@ -445,9 +616,13 @@ window.addEventListener('drop', async (e) => {
   e.preventDefault();
   dragDepth = 0;
   document.body.classList.remove('dragging');
-  const file = e.dataTransfer?.files?.[0];
-  if (!file) return;
-  loadFile({ data: new Uint8Array(await file.arrayBuffer()), name: file.name, path: api.pathForFile(file) });
+  const list = [...(e.dataTransfer?.files || [])];
+  if (!list.length) return; // on macOS the native shell reads the files (see onDropPaths)
+  const files = [];
+  for (const file of list) {
+    files.push({ data: new Uint8Array(await file.arrayBuffer()), name: file.name, path: api.pathForFile(file) });
+  }
+  dropFiles(files);
 });
 
 document.body.classList.add(`platform-${api.platform}`);

@@ -23,14 +23,14 @@ let bridgeJS = #"""
   const h = window.webkit.messageHandlers.native;
   const call = (cmd, args) => h.postMessage({ cmd, args: args ?? null });
   const base = `\#(scheme)://\#(host)/`;
-  let onOpen = () => {}, onMenu = () => {};
+  let onOpen = () => {}, onMenu = () => {}, onDrop = () => {};
   const withData = async (f) => {
     if (!f) return null;
     const r = await fetch(base + '__file/' + f.token);
     if (!r.ok) throw new Error('Couldn’t read file');
     return { path: f.path, name: f.name, data: new Uint8Array(await r.arrayBuffer()) };
   };
-  window.__native = { openPath: (p) => onOpen(p), menu: (c) => onMenu(c) };
+  window.__native = { openPath: (p) => onOpen(p), dropPaths: (ps) => onDrop(ps), menu: (c) => onMenu(c) };
   window.api = {
     platform: 'darwin',
     openDialog: async () => withData(await call('openDialog')),
@@ -48,8 +48,10 @@ let bridgeJS = #"""
     },
     reveal: (p) => call('reveal', p),
     setDirty: (v) => call('setDirty', !!v),
+    growTo: (h) => call('growTo', h),
     pathForFile: () => null, // native drops are handled by the window (see WebView.performDragOperation)
     onOpenPath: (cb) => { onOpen = cb; },
+    onDropPaths: (cb) => { onDrop = cb; },
     onMenu: (cb) => { onMenu = cb; },
   };
 })();
@@ -58,7 +60,7 @@ let bridgeJS = #"""
 // MARK: - Web view with a native title bar and native file drops
 
 final class WebView: WKWebView {
-    var onDropFile: ((URL) -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
 
     // The page's title bar strip drags the window, like -webkit-app-region: drag in Electron.
     override func mouseDown(with event: NSEvent) {
@@ -77,10 +79,10 @@ final class WebView: WKWebView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-        guard let url = urls?.first else { return super.performDragOperation(sender) }
-        // Let the page clear its "Drop to open" overlay, then open the file natively so we know its folder.
+        guard let urls, !urls.isEmpty else { return super.performDragOperation(sender) }
+        // Let the page clear its "Drop to open" overlay, then hand it the files natively so we know their folder.
         evaluateJavaScript("window.dispatchEvent(new Event('drop'))")
-        onDropFile?(url)
+        onDropFiles?(urls)
         return true
     }
 }
@@ -162,7 +164,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         web.navigationDelegate = self
         web.allowsMagnification = false
         if #available(macOS 13.3, *) { web.isInspectable = true }
-        web.onDropFile = { [weak self] url in self?.open(url) }
+        web.onDropFiles = { [weak self] urls in self?.drop(urls) }
 
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 190),
@@ -174,7 +176,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         window.backgroundColor = bg
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentMinSize = NSSize(width: 440, height: 170)
-        window.contentMaxSize = NSSize(width: 10000, height: 320)
+        window.contentMaxSize = NSSize(width: 10000, height: 10000)
         window.collectionBehavior = [.fullScreenNone]
         window.delegate = self
         window.contentView = web
@@ -284,6 +286,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         }
     }
 
+    /// Files dropped on the window: the page opens the first, or adds them as tracks.
+    func drop(_ urls: [URL]) {
+        let paths = urls.filter(\.isFileURL).map { allow($0) }
+        guard !paths.isEmpty, pageReady, let web else { return }
+        web.evaluateJavaScript("window.__native.dropPaths(\(jsJSON(paths)))")
+    }
+
     func fileInfo(_ path: String) -> [String: Any] {
         let token = UUID().uuidString
         let url = URL(fileURLWithPath: path)
@@ -365,6 +374,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         case "reveal":
             if let p = args as? String, written.contains(p) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+            }
+            replyHandler(nil, nil)
+
+        case "growTo": // make the window tall enough for its tracks (never shrinks it)
+            if let h = (args as? NSNumber)?.doubleValue {
+                var frame = window.frame
+                let content = window.contentRect(forFrameRect: frame)
+                var delta = CGFloat(h) - content.height
+                if let vis = window.screen?.visibleFrame { delta = min(delta, vis.height - frame.height) }
+                if delta > 0 {
+                    frame.size.height += delta
+                    frame.origin.y -= delta // keep the top edge in place
+                    if let vis = window.screen?.visibleFrame, frame.minY < vis.minY { frame.origin.y = vis.minY }
+                    window.setFrame(frame, display: true, animate: true)
+                }
             }
             replyHandler(nil, nil)
 
@@ -583,6 +607,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         ])
         _ = sub("File", [
             cmd("Open…", "o", "open"),
+            cmd("Add Track…", "o", "addTrack", [.command, .shift]),
             cmd("Export…", "s", "export"),
             .separator(),
             std("Close", #selector(NSWindow.performClose(_:)), "w"),
@@ -592,7 +617,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
             cmd("Redo", "z", "redo", [.command, .shift]),
             .separator(),
             cmd("Split Clip", "s", "split", []),
-            cmd("Delete Clip", "\u{8}", "delete", []),
+            cmd("Delete Clip / Track", "\u{8}", "delete", []),
         ])
         let win = sub("Window", [
             std("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -607,6 +632,10 @@ final class MenuHandler: NSObject {
     let onPick: (String) -> Void
     init(_ onPick: @escaping (String) -> Void) { self.onPick = onPick }
     @objc func pick(_ sender: NSMenuItem) { if let v = sender.representedObject as? String { onPick(v) } }
+}
+
+func jsJSON(_ v: Any) -> String {
+    String(data: try! JSONSerialization.data(withJSONObject: v), encoding: .utf8)!
 }
 
 func jsString(_ s: String) -> String {

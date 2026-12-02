@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, screen } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
 
@@ -47,7 +47,6 @@ function createWindow() {
     height: 190,
     minWidth: 440,
     minHeight: 170,
-    maxHeight: 320,
     show: false,
     title: 'Audio Clipper',
     backgroundColor: BG,
@@ -98,7 +97,7 @@ function buildMenu() {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       { role: 'appMenu' },
-      { label: 'File', submenu: [cmd('Open…', 'Cmd+O', 'open'), cmd('Export…', 'Cmd+S', 'export'), { type: 'separator' }, { role: 'close' }] },
+      { label: 'File', submenu: [cmd('Open…', 'Cmd+O', 'open'), cmd('Add Track…', 'Shift+Cmd+O', 'addTrack'), cmd('Export…', 'Cmd+S', 'export'), { type: 'separator' }, { role: 'close' }] },
       {
         label: 'Edit',
         submenu: [
@@ -106,7 +105,7 @@ function buildMenu() {
           cmd('Redo', 'Shift+Cmd+Z', 'redo'),
           { type: 'separator' },
           cmd('Split Clip', 'S', 'split'),
-          cmd('Delete Clip', 'Backspace', 'delete'),
+          cmd('Delete Clip / Track', 'Backspace', 'delete'),
         ],
       },
       { role: 'windowMenu' },
@@ -193,6 +192,15 @@ ipcMain.handle('export-menu', (_e, { multi, count }) => {
 
 ipcMain.handle('reveal', (_e, p) => {
   if (writtenFiles.has(p)) shell.showItemInFolder(p);
+});
+
+// Make the window tall enough for its tracks (never shrinks it).
+ipcMain.on('grow-to', (_e, h) => {
+  if (!win || typeof h !== 'number') return;
+  const [w, ch] = win.getContentSize();
+  const room = screen.getDisplayMatching(win.getBounds()).workArea.height - (win.getSize()[1] - ch);
+  const next = Math.round(Math.min(h, room));
+  if (next > ch) win.setContentSize(w, next, true);
 });
 
 ipcMain.on('set-dirty', (_e, v) => {
