@@ -19,6 +19,7 @@ export function totalLength(ranges) {
 // The edit is a list of clips in play order. Each clip covers source samples [lo, hi)
 // (its extent when it was split off) and keeps [s, e) of that – the part inside the
 // yellow trim handles. Dragging a handle back out recovers trimmed audio.
+// A clip may also have a fade in / fade out: fi / fo samples (missing = none).
 
 export function makeTiles(length) {
   return [{ lo: 0, hi: length, s: 0, e: length }];
@@ -33,7 +34,10 @@ export function splitTile(tiles, i, p, minLen = 1) {
   const t = tiles[i];
   p = Math.round(p);
   if (!t || p - t.s < minLen || t.e - p < minLen) return null;
-  return [...tiles.slice(0, i), { lo: t.lo, hi: p, s: t.s, e: p }, { lo: p, hi: t.hi, s: p, e: t.e }, ...tiles.slice(i + 1)];
+  // the left part keeps the fade in, the right part the fade out
+  const a = clampFades({ lo: t.lo, hi: p, s: t.s, e: p, ...(t.fi && { fi: t.fi }) });
+  const b = clampFades({ lo: p, hi: t.hi, s: p, e: t.e, ...(t.fo && { fo: t.fo }) });
+  return [...tiles.slice(0, i), a, b, ...tiles.slice(i + 1)];
 }
 
 export function deleteTile(tiles, i) {
@@ -48,7 +52,62 @@ export function trimTile(tiles, i, edge, p, minLen = 1) {
   const next = { ...t };
   if (edge === 'start') next.s = Math.max(t.lo, Math.min(p, t.e - minLen));
   else next.e = Math.min(t.hi, Math.max(p, t.s + minLen));
+  return tiles.map((x, j) => (j === i ? clampFades(next) : x));
+}
+
+/** Keep a clip's fades inside it (the fade out wins if they'd overlap). */
+export function clampFades(t) {
+  const len = t.e - t.s;
+  const fo = Math.min(t.fo || 0, len);
+  const fi = Math.min(t.fi || 0, len - fo);
+  return fo === (t.fo || 0) && fi === (t.fi || 0) ? t : { ...t, fi, fo };
+}
+
+/** Set clip i's fade in ('in') or fade out ('out') to n samples, within the clip. */
+export function fadeTile(tiles, i, edge, n) {
+  const t = tiles[i];
+  const len = t.e - t.s;
+  n = Math.round(Math.max(0, n));
+  const next = edge === 'in' ? { ...t, fi: Math.min(n, len - (t.fo || 0)) } : { ...t, fo: Math.min(n, len - (t.fi || 0)) };
+  if ((next.fi || 0) === (t.fi || 0) && (next.fo || 0) === (t.fo || 0)) return tiles;
   return tiles.map((x, j) => (j === i ? next : x));
+}
+
+/** Fade shape, 0..1 -> gain: a smooth S-curve, so fades start and land without a bump. */
+export function fadeGain(x) {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  return (1 - Math.cos(Math.PI * x)) / 2;
+}
+
+/** Gain of clip t at sample k from its kept start, from its fades. */
+export function tileGain(t, k) {
+  const len = t.e - t.s;
+  let g = 1;
+  if (t.fi && k < t.fi) g *= fadeGain(k / t.fi);
+  if (t.fo && k > len - t.fo) g *= fadeGain((len - k) / t.fo);
+  return g;
+}
+
+/** Apply clip t's fades to audio where that clip starts at sample pos. */
+export function applyTileFades(clip, t, pos = 0) {
+  const len = t.e - t.s;
+  for (const ch of clip.channels) {
+    for (let i = 0; i < (t.fi || 0); i++) ch[pos + i] *= fadeGain(i / t.fi);
+    for (let i = 0; i < (t.fo || 0); i++) ch[pos + len - 1 - i] *= fadeGain(i / t.fo);
+  }
+  return clip;
+}
+
+/** Render a track's clips back to back, with short fades at cuts and each clip's own fades. */
+export function flattenTiles(source, tiles, cutFade = 0) {
+  const clip = flatten(source, keptRanges(tiles), cutFade);
+  let pos = 0;
+  for (const t of tiles) {
+    if (t.fi || t.fo) applyTileFades(clip, t, pos);
+    pos += t.e - t.s;
+  }
+  return clip;
 }
 
 /** Map a position in the kept (playable) audio to { index, src } within a clip. */

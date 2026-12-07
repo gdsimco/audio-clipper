@@ -163,6 +163,32 @@ test('mixing sums tracks at their offsets and spreads mono to stereo', () => {
   assert.deepEqual([...m.channels[1]], [1, 1, 0.5, -0.5]);
 });
 
+test('fades stay inside the clip and survive splits and trims', () => {
+  let t = ops.makeTiles(100);
+  t = ops.fadeTile(t, 0, 'in', 30);
+  t = ops.fadeTile(t, 0, 'out', 90); // only 70 left
+  assert.equal(t[0].fi, 30);
+  assert.equal(t[0].fo, 70);
+  assert.equal(ops.fadeTile(t, 0, 'in', 30), t); // no change, same array
+  const sp = ops.splitTile(ops.fadeTile(ops.fadeTile(ops.makeTiles(100), 0, 'in', 10), 0, 'out', 20), 0, 50);
+  assert.deepEqual([sp[0].fi, sp[0].fo || 0, sp[1].fi || 0, sp[1].fo], [10, 0, 0, 20]);
+  const tr = ops.trimTile(ops.fadeTile(ops.makeTiles(100), 0, 'out', 80), 0, 'end', 40);
+  assert.equal(tr[0].fo, 40);
+});
+
+test('flattening applies clip fades', () => {
+  const src = ops.makeClip(1000, [new Float32Array(100).fill(1)]);
+  let t = ops.fadeTile(ops.makeTiles(100), 0, 'in', 10);
+  t = ops.fadeTile(t, 0, 'out', 10);
+  const ch = ops.flattenTiles(src, t).channels[0];
+  assert.equal(ch[0], 0); // silent at the very start
+  assert.ok(ch[5] > 0.4 && ch[5] < 0.6); // halfway up
+  assert.equal(ch[50], 1); // untouched middle
+  assert.equal(ch[99], 0); // silent at the very end
+  assert.equal(ops.tileGain(t[0], 50), 1);
+  assert.equal(ops.tileGain(t[0], 0), 0);
+});
+
 let failed = 0;
 for (const t of tests) {
   try {

@@ -27,6 +27,7 @@ You need macOS 13 or newer and Apple's command line tools. If they're missing, t
 | Layer several sounds | With a file open, drop more audio files on the window (or **⇧⌘O** / *File → Add Track…*). Each one becomes its own track, played together with the others |
 | Line tracks up | Drag a clip to slide its whole track in time. It snaps to the playhead and to the other tracks' starts and ends. Click the time ruler to move the playhead |
 | Edit a track | Click it (or **↑/↓**) to select it; split, trim and delete then act on that track. **Delete** on a track with a single clip removes the track |
+| Fade in / out | Drag the small yellow knob at the selected clip's top-left corner to the right to fade it in, or the one at its top-right corner to the left to fade it out. Drag a knob back to its corner to remove the fade |
 | Undo / redo | **Ctrl/⌘+Z**, **Ctrl+Y** / **⇧⌘Z** |
 | Export | **Export** (Ctrl/⌘+S). With several clips you choose *separate files* (`name 1.wav`, `name 2.wav`, …) or *joined into one file*, as WAV or MP3. With several tracks, everything is mixed down into one file |
 

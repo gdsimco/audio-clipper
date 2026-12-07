@@ -24,6 +24,7 @@ const S = {
   playing: null,
   trimInfo: null, // set while a handle is being dragged
   moveInfo: null, // set while a track is being slid
+  fadeInfo: null, // set while a fade knob is being dragged
 };
 
 let audioCtx = null;
@@ -59,6 +60,18 @@ const strip = new Strip($('strip'), S, {
     updateTime();
   },
   moved: (i, offset) => commit(replaceTrack(i, { ...S.tracks[i], offset })),
+  fading: (info) => {
+    S.fadeInfo = info;
+    updateTime();
+  },
+  faded: (i, tiles, edge) => {
+    commit(replaceTrack(i, { ...S.tracks[i], tiles }));
+    // park the playhead just before the fade, so pressing play lets you hear it
+    const t = S.tracks[i];
+    const at = t.offset + ops.tileOffset(t.tiles, S.sel);
+    const c = t.tiles[S.sel];
+    seek(edge === 'in' ? at : Math.max(at, at + (c.e - c.s) - (c.fo || 0) - Math.round(S.rate * 0.5)));
+  },
 });
 
 window.audioClipper = { S, strip }; // handy in DevTools
@@ -206,7 +219,7 @@ const flatCache = new WeakMap(); // tiles -> that track's kept audio
 function flatTrack(tr) {
   let c = flatCache.get(tr.tiles);
   if (!c) {
-    c = ops.flatten(tr.source, ops.keptRanges(tr.tiles), Math.round((S.rate * FADE_MS) / 1000));
+    c = ops.flattenTiles(tr.source, tr.tiles, Math.round((S.rate * FADE_MS) / 1000));
     flatCache.set(tr.tiles, c);
   }
   return c;
@@ -419,7 +432,9 @@ async function exportAudio() {
   if (!target) return;
   const fade = Math.round((S.rate * FADE_MS) / 1000);
   const pieces = separate
-    ? single.tiles.map((t) => ops.fadeEdges(ops.flatten(single.source, [[t.s, t.e]]), fade, t.s > 0, t.e < single.source.length))
+    ? single.tiles.map((t) =>
+        ops.applyTileFades(ops.fadeEdges(ops.flatten(single.source, [[t.s, t.e]]), fade, t.s > 0, t.e < single.source.length), t),
+      )
     : [S.mix];
   try {
     const files = [];
@@ -454,6 +469,12 @@ function updateTime() {
     const len = ops.trackLength(info.tiles);
     const what = S.tracks.length > 1 ? 'track' : 'total';
     el.innerHTML = `<span class="hl">${info.edge === 'start' ? 'Start' : 'End'} ${formatTime(info.src / sr)}</span> · ${formatTime((t.e - t.s) / sr)} clip · ${formatTime(len / sr)} ${what}`;
+    return;
+  }
+  const fd = S.fadeInfo;
+  if (fd) {
+    const what = fd.edge === 'in' ? 'Fade in' : 'Fade out';
+    el.innerHTML = `<span class="hl">${fd.n ? `${what} ${(fd.n / sr).toFixed(2)} s` : `No ${what.toLowerCase()}`}</span>`;
     return;
   }
   const mv = S.moveInfo;

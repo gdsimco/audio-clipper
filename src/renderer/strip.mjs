@@ -2,9 +2,10 @@
 // waveform tiles, the selected clip gets a yellow frame with drag handles, and a white
 // playhead runs across every lane. With several tracks, dragging a clip slides its whole
 // track in time (snapping to other tracks' edges and the playhead), and a time ruler on
-// top scrubs.
+// top scrubs. The selected clip also has two fade knobs at its top corners: drag one
+// inward to fade the clip in or out.
 
-import { peakAmplitude, trimTile, trackLength } from './audio-ops.mjs';
+import { peakAmplitude, trimTile, trackLength, fadeTile, tileGain } from './audio-ops.mjs';
 
 const HW = 14; // handle width (also the side margin, so handles fit at the edges)
 const PAD_Y = 5; // room above/below tiles for the playhead
@@ -14,6 +15,8 @@ const RULER = 18; // time ruler height (several tracks only)
 const ROW_GAP = 6;
 const ROW_MIN = 46; // smallest comfortable lane height
 const SNAP_PX = 8;
+const KNOB_R = 5; // fade knob radius
+const KNOB_IN = 9; // knob centre, in from the clip's top corner
 
 const C = {
   lane: '#242426',
@@ -23,6 +26,7 @@ const C = {
   chevron: '#4a3b00',
   playhead: '#ffffff',
   label: 'rgba(242, 242, 247, 0.78)',
+  curve: 'rgba(242, 242, 247, 0.55)',
   ruler: '#6e6e73',
 };
 
@@ -55,7 +59,7 @@ export class Strip {
    * @param {HTMLCanvasElement} canvas
    * @param {object} S app state: tracks, cur, sel, mix, playhead (timeline samples)
    * @param {object} cb { select(track, clip), seek(t), trimming(info|null), trimmed(track, tiles, edge),
-   *                      moving(info|null), moved(track, offset) }
+   *                      moving(info|null), moved(track, offset), fading(info|null), faded(track, tiles, edge) }
    */
   constructor(canvas, S, cb) {
     this.canvas = canvas;
@@ -151,7 +155,7 @@ export class Strip {
     const p = this.preview?.track === i ? this.preview : null;
     if (!p) return layout(tr.tiles, tr.offset);
     if (p.offset != null) return layout(tr.tiles, p.offset);
-    if (p.edge === 'end') return layout(p.tiles, tr.offset);
+    if (p.edge !== 'start') return layout(p.tiles, tr.offset); // end handle, fades
     // Dragging a start handle: the clip's audio stays where it is and its left edge follows
     // the mouse. Everything else stays put until the drop.
     return layout(tr.tiles, tr.offset).map((it, j) => {
@@ -215,13 +219,15 @@ export class Strip {
         const from = Math.max(x0 + 2, 0);
         const to = Math.min(x1 - 2, this.w);
         for (let x = from; x < to; x += 3) {
-          const s0 = it.t.s + (this.xt(x) - it.at);
-          const a = Math.min(1, peakAmplitude(tr.source, tr.peaks, s0, s0 + 3 * spp) * gain);
+          const k = this.xt(x) - it.at;
+          const s0 = it.t.s + k;
+          const a = Math.min(1, peakAmplitude(tr.source, tr.peaks, s0, s0 + 3 * spp) * gain * tileGain(it.t, k + spp));
           const bh = Math.max(2, a * (rh - Math.min(14, rh / 3)));
           ctx.beginPath();
           ctx.roundRect(x, mid - bh / 2, 2, bh, 1);
           ctx.fill();
         }
+        if (it.t.fi || it.t.fo) this.drawFades(it, x0, x1, y, rh, i === S.cur && j === S.sel);
         if (this.multi && j === 0) {
           ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
           ctx.fillStyle = C.label;
@@ -256,6 +262,18 @@ export class Strip {
       ctx.fill();
       this.chevron(xs - HW / 2, y + rh / 2, -1, rh);
       this.chevron(xe + HW / 2, y + rh / 2, 1, rh);
+      if (this.drag?.type !== 'handle') {
+        for (const edge of ['in', 'out']) {
+          const k = this.knob(edge);
+          ctx.beginPath();
+          ctx.arc(k.x, k.y, KNOB_R, 0, Math.PI * 2);
+          ctx.fillStyle = C.yellow;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = C.chevron;
+          ctx.stroke();
+        }
+      }
     }
 
     // playhead
@@ -269,6 +287,63 @@ export class Strip {
       ctx.fill();
       ctx.shadowBlur = 0;
     }
+  }
+
+  /** The fade curve over a clip: the outline of its volume, from silent to full. */
+  drawFades(it, x0, x1, y, rh, selected) {
+    const { ctx } = this;
+    const bottom = y + rh - 2;
+    const top = y + BORDER + 1;
+    const segment = (from, to) => {
+      ctx.beginPath();
+      for (let x = from; x <= to + 0.5; x += 2) {
+        const g = tileGain(it.t, this.xt(Math.min(x, to)) - it.at);
+        const py = bottom - g * (bottom - top);
+        if (x === from) ctx.moveTo(x, py);
+        else ctx.lineTo(x, py);
+      }
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = selected ? C.yellow : C.curve;
+      ctx.stroke();
+      // shade the part the fade removes
+      ctx.lineTo(to, top - 2);
+      ctx.lineTo(from, top - 2);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(16, 16, 18, 0.35)';
+      ctx.fill();
+    };
+    if (it.t.fi) segment(x0, Math.min(x1, this.tx(it.at + it.t.fi)));
+    if (it.t.fo) segment(Math.max(x0, this.tx(it.at + it.len - it.t.fo)), x1);
+  }
+
+  /** Where the selected clip's fade knob is: x for its true fade length, and where it's drawn. */
+  knob(edge) {
+    const { cur, sel } = this.S;
+    const it = this.items(cur)[sel];
+    const y = this.rowY(cur) + KNOB_IN;
+    const xs = this.tx(it.at);
+    const xe = this.tx(it.at + it.len);
+    if (edge === 'in') {
+      const at = this.tx(it.at + (it.t.fi || 0));
+      return { at, x: Math.min(Math.max(at, xs + KNOB_IN), (xs + xe) / 2), y };
+    }
+    const at = this.tx(it.at + it.len - (it.t.fo || 0));
+    return { at, x: Math.max(Math.min(at, xe - KNOB_IN), (xs + xe) / 2), y };
+  }
+
+  hitFade(x, y) {
+    if (!this.items(this.S.cur)[this.S.sel]) return null;
+    let best = null;
+    let bestD = KNOB_R + 4;
+    for (const edge of ['in', 'out']) {
+      const k = this.knob(edge);
+      const d = Math.hypot(x - k.x, y - k.y);
+      if (d <= bestD) {
+        bestD = d;
+        best = edge;
+      }
+    }
+    return best;
   }
 
   drawRuler() {
@@ -332,6 +407,15 @@ export class Strip {
     } catch {
       /* pointer already gone */
     }
+    const fade = this.hitFade(x, y);
+    if (fade) {
+      const { cur, sel } = this.S;
+      this.frozen = this.total;
+      this.drag = { type: 'fade', edge: fade, item: this.items(cur)[sel], grab: x - this.knob(fade).at };
+      this.preview = { track: cur, tiles: this.S.tracks[cur].tiles, edge: 'fade' };
+      this.updateFade(x);
+      return;
+    }
     const edge = this.hitHandle(x, y);
     if (edge) {
       const { cur, sel } = this.S;
@@ -373,6 +457,18 @@ export class Strip {
     this.redraw();
   }
 
+  updateFade(x) {
+    const { cur, sel, tracks } = this.S;
+    const { item, edge, grab } = this.drag;
+    const px = edge === 'in' ? x - grab - this.tx(item.at) : this.tx(item.at + item.len) - (x - grab);
+    const n = px < 3 ? 0 : px * this.spp; // a few pixels from the corner means no fade
+    const tiles = fadeTile(tracks[cur].tiles, sel, edge, n);
+    this.preview = { track: cur, tiles, edge: 'fade' };
+    const t = tiles[sel];
+    this.cb.fading({ edge, n: (edge === 'in' ? t.fi : t.fo) || 0 });
+    this.redraw();
+  }
+
   updateMove(x) {
     const d = this.drag;
     const { tracks, playhead } = this.S;
@@ -406,12 +502,14 @@ export class Strip {
     const d = this.drag;
     if (!d) {
       let cursor = 'pointer';
-      if (this.hitHandle(x, y)) cursor = 'ew-resize';
+      if (this.hitFade(x, y)) cursor = 'col-resize';
+      else if (this.hitHandle(x, y)) cursor = 'ew-resize';
       else if (this.multi && y >= this.top - 2 && this.clipAt(this.items(this.rowAt(y)), this.xt(x)) >= 0) cursor = 'grab';
       this.canvas.style.cursor = cursor;
       return;
     }
     if (d.type === 'handle') this.updateHandle(x);
+    else if (d.type === 'fade') this.updateFade(x);
     else if (d.type === 'scrub') this.cb.seek(this.xt(x));
     else {
       if (d.type === 'grab') {
@@ -433,6 +531,9 @@ export class Strip {
     if (d?.type === 'handle') {
       this.cb.trimming(null);
       if (p.tiles !== this.S.tracks[p.track].tiles) this.cb.trimmed(p.track, p.tiles, d.edge);
+    } else if (d?.type === 'fade') {
+      this.cb.fading(null);
+      if (p.tiles !== this.S.tracks[p.track].tiles) this.cb.faded(p.track, p.tiles, d.edge);
     } else if (d?.type === 'move') {
       this.cb.moving(null);
       this.canvas.style.cursor = 'grab';
@@ -449,6 +550,7 @@ export class Strip {
     this.preview = null;
     this.frozen = null;
     if (d?.type === 'handle') this.cb.trimming(null);
+    if (d?.type === 'fade') this.cb.fading(null);
     if (d?.type === 'move') this.cb.moving(null);
     this.redraw();
   }
